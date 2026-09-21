@@ -1166,6 +1166,98 @@ static void test_eskf_static_supervisor(void)
     check_true(estimate.zero_velocity_update_count >= 2U, "stationary supervisor applies periodic ZUPT");
 }
 
+static void test_static_alignment_requires_continuous_samples(void)
+{
+    int fault;
+    for (fault = 0; fault < 4; ++fault) {
+        AerakiaEskf filter;
+        AerakiaEskfConfig config;
+        AerakiaImuSample sample = level_sample(10000U);
+        unsigned i;
+        aerakia_eskf_default_config(&config);
+        config.static_alignment_duration_s = 0.08f;
+        config.static_alignment_min_samples = 10U;
+        aerakia_eskf_init(&filter, &config, NULL, NULL);
+        sample.flags |= AERAKIA_SAMPLE_STATIONARY;
+        for (i = 0; i < 9U; ++i) {
+            sample.timestamp_us = 10000U + i * 10000U;
+            (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+        }
+        check_true(!filter.static_alignment_complete, "partial alignment remains pending");
+        if (fault == 0) sample.angular_rate_rad_s.z = NAN;
+        if (fault == 1) sample.timestamp_us -= 10000U;
+        if (fault == 2) sample.timestamp_us += 1000000U;
+        if (fault == 3) sample.timestamp_us += 1U;
+        check_true(aerakia_eskf_process_imu(&filter, &sample, NULL) < 0,
+                   "bad alignment input is rejected before calibration");
+        check_true(!filter.static_alignment_complete && filter.static_alignment_samples == 0U,
+                   "bad sample breaks pending alignment evidence");
+        sample.angular_rate_rad_s.z = 0.0f;
+        sample.timestamp_us = filter.last_timestamp_us + 10000U;
+        for (i = 0; i < 9U; ++i) {
+            (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+            sample.timestamp_us += 10000U;
+        }
+        check_true(!filter.static_alignment_complete, "fresh complete window is required");
+        (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+        check_true(filter.static_alignment_complete, "uninterrupted new window aligns");
+    }
+}
+
+static void test_static_alignment_quarantine_and_scatter(void)
+{
+    AerakiaEskf filter;
+    AerakiaEskfConfig config;
+    AerakiaImuSample sample = level_sample(10000U);
+    unsigned i;
+    int fault;
+    aerakia_eskf_default_config(&config);
+    config.static_alignment_duration_s = 0.08f;
+    config.static_alignment_min_samples = 10U;
+    config.static_alignment_settling_duration_s = 0.10f;
+    config.static_alignment_max_gyro_std_rad_s = 0.001f;
+    config.static_alignment_max_accel_std_m_s2 = 0.03f;
+    sample.flags |= AERAKIA_SAMPLE_STATIONARY;
+    aerakia_eskf_init(&filter, &config, NULL, NULL);
+    for (i = 0; i < 10U; ++i) {
+        sample.timestamp_us = 10000U + i * 10000U;
+        sample.angular_rate_rad_s.z = 0.004f;
+        (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+    }
+    check_true(filter.static_alignment_samples == 0U && !filter.static_alignment_complete,
+               "quarantine excludes transient gyro means");
+    for (i = 10; i < 22U; ++i) {
+        sample.timestamp_us = 10000U + i * 10000U;
+        sample.angular_rate_rad_s.z = -0.0005f;
+        (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+    }
+    check_true(filter.static_alignment_complete && fabs(filter.core.state.gb[2] + 0.0005) < 1e-6,
+               "only post-quarantine samples seed bias");
+
+    for (fault = 0; fault < 2; ++fault) {
+        aerakia_eskf_init(&filter, &config, NULL, NULL);
+        sample = level_sample(10000U);
+        sample.flags |= AERAKIA_SAMPLE_STATIONARY;
+        for (i = 0; i < 21U; ++i) {
+            sample.timestamp_us = 10000U + i * 10000U;
+            if (fault == 0) sample.angular_rate_rad_s.z = (i % 2U) ? 0.004f : -0.004f;
+            if (fault == 1) sample.acceleration_m_s2.x = (i % 2U) ? 0.1f : -0.1f;
+            (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+        }
+        check_true(!filter.static_alignment_complete && filter.static_alignment_samples == 0U,
+                   "gyro/accel scatter rejects entire seed window");
+        check_true(filter.core.state.gb[2] == 0.0, "rejected window does not mutate gyro bias");
+        sample.angular_rate_rad_s.z = -0.0005f;
+        sample.acceleration_m_s2.x = 0.0f;
+        for (i = 21; i < 45U; ++i) {
+            sample.timestamp_us = 10000U + i * 10000U;
+            (void)aerakia_eskf_process_imu(&filter, &sample, NULL);
+        }
+        check_true(filter.static_alignment_complete && fabs(filter.core.state.gb[2] + 0.0005) < 1e-6,
+                   "clean window after scatter rejection can align");
+    }
+}
+
 static void test_eskf_zero_angular_rate_observation(void)
 {
     AerakiaEskf filter;
@@ -1748,6 +1840,8 @@ int main(void)
     test_eskf_adapter_stationary();
     test_eskf_health_covers_state_and_covariance();
     test_eskf_static_supervisor();
+    test_static_alignment_requires_continuous_samples();
+    test_static_alignment_quarantine_and_scatter();
     test_eskf_zero_angular_rate_observation();
     test_eskf_navigation_recovery_and_heading();
     test_eskf_cold_start_attitude_alignment();
