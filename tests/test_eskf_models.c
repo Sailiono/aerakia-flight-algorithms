@@ -442,8 +442,6 @@ static void test_randomized_heading_models(void)
         double dq[4];
         double plus_q[4];
         double minus_q[4];
-        double plus_heading;
-        double minus_heading;
         double unused_H[3];
         double reference_ned[3] = {
             uniform(0.2, 1.0), uniform(-0.8, 0.8), uniform(-1.0, 1.0)
@@ -460,6 +458,8 @@ static void test_randomized_heading_models(void)
         check_true(eskf_model_heading(q, &heading, heading_H),
                    "random trusted-heading geometry is observable");
         for (axis = 0; axis < 3; ++axis) {
+            double plus_heading = 0.0;
+            double minus_heading = 0.0;
             double derivative;
             perturbation[0] = 0.0;
             perturbation[1] = 0.0;
