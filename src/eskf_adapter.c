@@ -301,6 +301,10 @@ static void reset_static_collection(AerakiaEskf *filter)
     memset(filter->static_acceleration_sum, 0, sizeof(filter->static_acceleration_sum));
     memset(filter->static_angular_rate_sum, 0, sizeof(filter->static_angular_rate_sum));
     memset(filter->static_magnetic_sum, 0, sizeof(filter->static_magnetic_sum));
+    memset(filter->static_acceleration_m2, 0, sizeof(filter->static_acceleration_m2));
+    memset(filter->static_angular_rate_m2, 0, sizeof(filter->static_angular_rate_m2));
+    filter->static_settling_start_timestamp_us = 0U;
+    filter->static_settling_active = false;
     filter->static_alignment_start_timestamp_us = 0U;
     filter->static_alignment_samples = 0U;
     filter->static_magnetic_samples = 0U;
@@ -336,15 +340,32 @@ static void collect_static_sample(AerakiaEskf *filter, const AerakiaImuSample *s
 {
     int axis;
     bool magnetic_accepted = false;
+    const double acceleration[3] = {sample->acceleration_m_s2.x,
+        sample->acceleration_m_s2.y, sample->acceleration_m_s2.z};
+    const double angular_rate[3] = {sample->angular_rate_rad_s.x,
+        sample->angular_rate_rad_s.y, sample->angular_rate_rad_s.z};
+    if (!filter->static_settling_active) {
+        filter->static_settling_start_timestamp_us = sample->timestamp_us;
+        filter->static_settling_active = true;
+    }
+    if ((double)(sample->timestamp_us - filter->static_settling_start_timestamp_us)
+        * 1.0e-6 < filter->config.static_alignment_settling_duration_s) {
+        return;
+    }
     if (filter->static_alignment_samples == 0U) {
         filter->static_alignment_start_timestamp_us = sample->timestamp_us;
     }
-    filter->static_acceleration_sum[0] += sample->acceleration_m_s2.x;
-    filter->static_acceleration_sum[1] += sample->acceleration_m_s2.y;
-    filter->static_acceleration_sum[2] += sample->acceleration_m_s2.z;
-    filter->static_angular_rate_sum[0] += sample->angular_rate_rad_s.x;
-    filter->static_angular_rate_sum[1] += sample->angular_rate_rad_s.y;
-    filter->static_angular_rate_sum[2] += sample->angular_rate_rad_s.z;
+    for (axis = 0; axis < 3; ++axis) {
+        const double count = (double)filter->static_alignment_samples;
+        const double old_acc_mean = count > 0.0 ? filter->static_acceleration_sum[axis] / count : 0.0;
+        const double old_gyr_mean = count > 0.0 ? filter->static_angular_rate_sum[axis] / count : 0.0;
+        filter->static_acceleration_sum[axis] += acceleration[axis];
+        filter->static_angular_rate_sum[axis] += angular_rate[axis];
+        filter->static_acceleration_m2[axis] += (acceleration[axis] - old_acc_mean)
+            * (acceleration[axis] - filter->static_acceleration_sum[axis] / (count + 1.0));
+        filter->static_angular_rate_m2[axis] += (angular_rate[axis] - old_gyr_mean)
+            * (angular_rate[axis] - filter->static_angular_rate_sum[axis] / (count + 1.0));
+    }
     filter->static_alignment_samples++;
 
     if (filter->config.fuse_magnetometer
@@ -370,6 +391,19 @@ static void collect_static_sample(AerakiaEskf *filter, const AerakiaImuSample *s
         eskf_float_t tilt_acceleration_mean[3];
         eskf_float_t angular_rate_mean[3];
         const double inverse_count = 1.0 / (double)filter->static_alignment_samples;
+        const double gyro_limit = filter->config.static_alignment_max_gyro_std_rad_s;
+        const double accel_limit = filter->config.static_alignment_max_accel_std_m_s2;
+        const double dof = (double)filter->static_alignment_samples - 1.0;
+        for (axis = 0; axis < 3; ++axis) {
+            if ((gyro_limit > 0.0 && (dof <= 0.0
+                    || filter->static_angular_rate_m2[axis] > dof * gyro_limit * gyro_limit))
+                || (accel_limit > 0.0 && (dof <= 0.0
+                    || filter->static_acceleration_m2[axis] > dof * accel_limit * accel_limit))) {
+                /* A failed window contributes nothing to the bias or attitude seed. */
+                reset_static_collection(filter);
+                return;
+            }
+        }
         for (axis = 0; axis < 3; ++axis) {
             acceleration_mean[axis] = filter->static_acceleration_sum[axis] * inverse_count;
             tilt_acceleration_mean[axis] = acceleration_mean[axis];
@@ -472,6 +506,9 @@ void aerakia_eskf_default_config(AerakiaEskfConfig *config)
     config->static_align_attitude = true;
     config->static_alignment_duration_s = 1.0f;
     config->static_alignment_min_samples = 100U;
+    config->static_alignment_settling_duration_s = 0.0f;
+    config->static_alignment_max_gyro_std_rad_s = 0.0f;
+    config->static_alignment_max_accel_std_m_s2 = 0.0f;
     /* Conservative floors include residual calibration and mounting error. */
     config->static_tilt_uncertainty_rad = 2.0f * AERAKIA_PI_F / 180.0f;
     config->static_heading_uncertainty_rad = 10.0f * AERAKIA_PI_F / 180.0f;
@@ -544,6 +581,18 @@ void aerakia_eskf_init(
     if (!isfinite(filter->config.navigation_recovery_probation_max_update_gap_s)
         || filter->config.navigation_recovery_probation_max_update_gap_s <= 0.0f) {
         filter->config.navigation_recovery_probation_max_update_gap_s = 0.3f;
+    }
+    if (!isfinite(filter->config.static_alignment_settling_duration_s)
+        || filter->config.static_alignment_settling_duration_s < 0.0f) {
+        filter->config.static_alignment_settling_duration_s = defaults.static_alignment_settling_duration_s;
+    }
+    if (!isfinite(filter->config.static_alignment_max_gyro_std_rad_s)
+        || filter->config.static_alignment_max_gyro_std_rad_s < 0.0f) {
+        filter->config.static_alignment_max_gyro_std_rad_s = defaults.static_alignment_max_gyro_std_rad_s;
+    }
+    if (!isfinite(filter->config.static_alignment_max_accel_std_m_s2)
+        || filter->config.static_alignment_max_accel_std_m_s2 < 0.0f) {
+        filter->config.static_alignment_max_accel_std_m_s2 = defaults.static_alignment_max_accel_std_m_s2;
     }
     filter->horizontal_position_initialized = initial_position_ned_m != NULL;
     filter->attitude_seeded = initial_quaternion_wxyz != NULL;
@@ -619,7 +668,7 @@ AerakiaStatus aerakia_eskf_process_imu(
 {
     eskf_float_t acceleration[3];
     eskf_float_t angular_rate[3];
-    float dt;
+    float dt = 0.0f;
 
     if (filter == NULL || sample == NULL) {
         return AERAKIA_STATUS_INVALID_ARGUMENT;
@@ -628,12 +677,27 @@ AerakiaStatus aerakia_eskf_process_imu(
         != (AERAKIA_SAMPLE_ACCEL_VALID | AERAKIA_SAMPLE_GYRO_VALID)
         || !vector_is_finite(sample->acceleration_m_s2)
         || !vector_is_finite(sample->angular_rate_rad_s)) {
+        if (!filter->static_alignment_complete) reset_static_collection(filter);
         filter->rejected_samples++;
         return AERAKIA_STATUS_MISSING_MEASUREMENT;
     }
     if (filter->has_timestamp && sample->timestamp_us <= filter->last_timestamp_us) {
+        if (!filter->static_alignment_complete) reset_static_collection(filter);
         filter->rejected_samples++;
         return AERAKIA_STATUS_TIMESTAMP_ERROR;
+    }
+
+    if (filter->has_timestamp) {
+        dt = (float)(sample->timestamp_us - filter->last_timestamp_us) * 1.0e-6f;
+        if (dt < filter->config.minimum_dt_s || dt > filter->config.maximum_dt_s) {
+            if (!filter->static_alignment_complete) reset_static_collection(filter);
+            if (dt > filter->config.maximum_dt_s) {
+                /* Re-anchor after a forward gap, without integrating/collecting it. */
+                filter->last_timestamp_us = sample->timestamp_us;
+            }
+            filter->rejected_samples++;
+            return AERAKIA_STATUS_TIMESTAMP_ERROR;
+        }
     }
 
     filter->stationary_detected = sample_is_stationary(filter, sample);
@@ -659,17 +723,6 @@ AerakiaStatus aerakia_eskf_process_imu(
         filter->has_timestamp = true;
         aerakia_eskf_get_estimate(filter, estimate);
         return AERAKIA_STATUS_INITIALIZED;
-    }
-    dt = (float)(sample->timestamp_us - filter->last_timestamp_us) * 1.0e-6f;
-    if (dt < filter->config.minimum_dt_s) {
-        filter->rejected_samples++;
-        return AERAKIA_STATUS_TIMESTAMP_ERROR;
-    }
-    if (dt > filter->config.maximum_dt_s) {
-        /* Re-anchor after a forward transport gap; never integrate across it. */
-        filter->last_timestamp_us = sample->timestamp_us;
-        filter->rejected_samples++;
-        return AERAKIA_STATUS_TIMESTAMP_ERROR;
     }
     filter->last_timestamp_us = sample->timestamp_us;
 

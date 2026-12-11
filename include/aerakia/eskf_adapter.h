@@ -52,6 +52,13 @@ typedef struct {
     bool static_align_attitude;
     float static_alignment_duration_s;
     uint32_t static_alignment_min_samples;
+    /** Optional continuous stationary quarantine before collecting means (zero disables). */
+    float static_alignment_settling_duration_s;
+    /** Optional per-axis sample standard-deviation limits; zero disables each check.
+     * These reject transients/vibration, not constant yaw motion. The caller must
+     * independently ensure the board is stationary during initial calibration. */
+    float static_alignment_max_gyro_std_rad_s;
+    float static_alignment_max_accel_std_m_s2;
     float static_tilt_uncertainty_rad;
     float static_heading_uncertainty_rad;
     /** Opt-in variance assigned after an accepted multi-pose calibration seed. */
@@ -238,6 +245,10 @@ typedef struct {
     double static_acceleration_sum[3];
     double static_angular_rate_sum[3];
     double static_magnetic_sum[3];
+    double static_acceleration_m2[3];
+    double static_angular_rate_m2[3];
+    uint64_t static_settling_start_timestamp_us;
+    bool static_settling_active;
     uint64_t static_alignment_start_timestamp_us;
     uint64_t last_zero_velocity_timestamp_us;
     uint32_t static_alignment_samples;
