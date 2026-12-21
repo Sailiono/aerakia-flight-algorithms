@@ -133,25 +133,25 @@
   ],
   "merged_shards": [
     {
-      "path": "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/airspeed-wind-a1.json",
+      "path": "build/airspeed-wind-a1.json",
       "record_count": 120,
       "record_sha256": "88a14101e54a19951db85a1f6fe350b48131e879c23af49d990d203040a41e10",
       "status": "passed"
     },
     {
-      "path": "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/airspeed-wind-a2.json",
+      "path": "build/airspeed-wind-a2.json",
       "record_count": 120,
       "record_sha256": "b107db058eff9c9a487f4f6b9bc1c15b77a761787c15a7f2f541448df6d12227",
       "status": "failed"
     },
     {
-      "path": "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/airspeed-wind-b1.json",
+      "path": "build/airspeed-wind-b1.json",
       "record_count": 120,
       "record_sha256": "4273a64dff9be5ccaf067d456dc1805121c46fce27ad7d572e6a15dbc3f368db",
       "status": "failed"
     },
     {
-      "path": "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/airspeed-wind-b2.json",
+      "path": "build/airspeed-wind-b2.json",
       "record_count": 120,
       "record_sha256": "b9e6ac24b98e9f3fc776230d6cb12153cd47bdafa03d8a63b02b61545ecee117",
       "status": "failed"

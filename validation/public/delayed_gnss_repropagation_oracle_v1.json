@@ -54,7 +54,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "100",
         "--delay-ms",
@@ -141,7 +141,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "100",
         "--delay-ms",
@@ -228,7 +228,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "100",
         "--delay-ms",
@@ -315,7 +315,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "100",
         "--delay-ms",
@@ -402,7 +402,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "200",
         "--delay-ms",
@@ -489,7 +489,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "200",
         "--delay-ms",
@@ -576,7 +576,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "200",
         "--delay-ms",
@@ -663,7 +663,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "200",
         "--delay-ms",
@@ -750,7 +750,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "400",
         "--delay-ms",
@@ -837,7 +837,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "400",
         "--delay-ms",
@@ -924,7 +924,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "400",
         "--delay-ms",
@@ -1011,7 +1011,7 @@
         }
       ],
       "command": [
-        "/home/clark/DevFiles/OneDev/aerakia-flight-algorithms/build/final-host/aerakia_delayed_gnss_reprop_oracle",
+        "build/final-host/aerakia_delayed_gnss_reprop_oracle",
         "--rate-hz",
         "400",
         "--delay-ms",
