@@ -10,6 +10,39 @@
 
 #include <aerakia/eskf_types.h>
 
+/** Non-zero 3x3 blocks of the 15x15 discrete right-error transition matrix F. */
+typedef struct {
+    eskf_float_t f00[3][3]; /* dtheta <- dtheta: R_delta^T */
+    eskf_float_t f04[3][3]; /* dtheta <- dgb:    -J_r * dt */
+    eskf_float_t f10[3][3]; /* dv     <- dtheta: -R_nb * [a]_x * dt */
+    eskf_float_t f13[3][3]; /* dv     <- dab:    -R_nb * dt */
+    eskf_float_t f20[3][3]; /* dp     <- dtheta: -0.5 * R_nb * [a]_x * dt^2 */
+    eskf_float_t f23[3][3]; /* dp     <- dab:    -0.5 * R_nb * dt^2 */
+    eskf_float_t dt;        /* dp     <- dv:     dt * I_3 */
+} ESKF_TransitionBlocks;
+
+/** Distinct non-zero scalar entries of the discrete process-noise matrix Q. */
+typedef struct {
+    eskf_float_t q_theta;
+    eskf_float_t q_v;
+    eskf_float_t q_vp;
+    eskf_float_t q_p;
+    eskf_float_t q_ab;
+    eskf_float_t q_gb;
+} ESKF_ProcessNoiseScalars;
+
+/** Compute the sparse non-zero blocks of the discrete transition matrix F. */
+void eskf_model_transition_blocks(const eskf_float_t q[4],
+                                  const eskf_float_t acceleration_body[3],
+                                  const eskf_float_t angular_rate_body[3],
+                                  eskf_float_t dt,
+                                  ESKF_TransitionBlocks *blocks);
+
+/** Compute the sparse scalar entries of the discrete process-noise matrix Q. */
+void eskf_model_process_noise_scalars(const ESKF_Config *config,
+                                      eskf_float_t dt,
+                                      ESKF_ProcessNoiseScalars *scalars);
+
 /** Discrete right-error transition with exact SO(3) attitude and position dt-squared coupling. */
 void eskf_model_transition(const eskf_float_t q[4],
                            const eskf_float_t acceleration_body[3],

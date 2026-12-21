@@ -29,94 +29,65 @@
 /** 99.7300204% chi-square limit for a three-dimensional observation. */
 #define ESKF_NIS_LIMIT_3D_3SIGMA ESKF_SCALAR(14.1564136091267)
 
+/** Active Jacobian column cap handled by the exact block-sparse Joseph path. */
+#define ESKF_SPARSE_MAX_ACTIVE_COLS 3
+
 /* ============================================================================
  * Private Helper Functions
  * ============================================================================ */
 
-/**
- * @brief Inject error state into nominal state
- *
- * This is the "ESKF soul" - the operation that transfers error estimates
- * back to the nominal state after a measurement update.
- *
- * Operations:
- *   - Position:   p += dp
- *   - Velocity:   v += dv
- *   - Quaternion: q = q ⊗ δq, where δq ≈ [1, dθ/2]
- *   - Biases:     ab += dab, gb += dgb
- *
- * @param h   Pointer to filter handle
- * @param dx  Error state vector [15]
- */
+/** Inject error state dx into nominal state (p, v, ab, gb, q = q * dq). */
 static void _inject_error(ESKF_Handle *h, const eskf_float_t dx[15]) {
+    eskf_float_t dtheta[3], dq[4], q_new[4];
+    int i;
     if (!h) return;
-
-    /* Position: p += dp */
-    h->state.p[0] += dx[ESKF_IDX_DP + 0];
-    h->state.p[1] += dx[ESKF_IDX_DP + 1];
-    h->state.p[2] += dx[ESKF_IDX_DP + 2];
-
-    /* Velocity: v += dv */
-    h->state.v[0] += dx[ESKF_IDX_DV + 0];
-    h->state.v[1] += dx[ESKF_IDX_DV + 1];
-    h->state.v[2] += dx[ESKF_IDX_DV + 2];
-
-    /* Accel Bias: ab += dab */
-    h->state.ab[0] += dx[ESKF_IDX_DAB + 0];
-    h->state.ab[1] += dx[ESKF_IDX_DAB + 1];
-    h->state.ab[2] += dx[ESKF_IDX_DAB + 2];
-
-    /* Gyro Bias: gb += dgb */
-    h->state.gb[0] += dx[ESKF_IDX_DGB + 0];
-    h->state.gb[1] += dx[ESKF_IDX_DGB + 1];
-    h->state.gb[2] += dx[ESKF_IDX_DGB + 2];
-
-    /* Quaternion: q = q ⊗ δq
-     * δq is constructed from the rotation error dtheta:
-     * δq = [1, dθ/2] ≈ exp(dθ/2) for small angles
-     */
-    eskf_float_t dtheta[3] = {
-        dx[ESKF_IDX_DTHETA + 0],
-        dx[ESKF_IDX_DTHETA + 1],
-        dx[ESKF_IDX_DTHETA + 2]
-    };
-
-    eskf_float_t dq[4];
+    for (i = 0; i < 3; ++i) {
+        h->state.p[i] += dx[ESKF_IDX_DP + i];
+        h->state.v[i] += dx[ESKF_IDX_DV + i];
+        h->state.ab[i] += dx[ESKF_IDX_DAB + i];
+        h->state.gb[i] += dx[ESKF_IDX_DGB + i];
+        dtheta[i] = dx[ESKF_IDX_DTHETA + i];
+    }
     eskf_quat_from_rotation_vector(dtheta, dq);
-
-    eskf_float_t q_new[4];
     eskf_quat_mult(h->state.q, dq, q_new);
     eskf_quat_normalize(q_new);
     eskf_quat_copy(q_new, h->state.q);
-
-    /* Note: Error state is implicitly reset to zero after injection.
-     * In ESKF, we don't maintain a separate dx vector - it's computed
-     * fresh each update cycle from K*z. */
 }
 
-/** Apply the covariance reset Jacobian after attitude-error injection. */
+/**
+ * Apply covariance reset Jacobian G = diag(I_3 - 0.5*[dtheta]_x, I_12):
+ * P[3..14][3..14] invariant, P[0..2][3..14] = G0*P[0..2][3..14], P_00 = G0*P_00*G0^T.
+ */
 static void _reset_error_covariance(ESKF_Handle *h, const eskf_float_t dx[15]) {
-    eskf_float_t G[15][15];
-    eskf_float_t Q_zero[15][15];
-    eskf_float_t dtheta[3];
-    eskf_float_t skew[3][3];
-    int i;
-    int j;
-
+    eskf_float_t G0[3][3], T[3][3], h0, h1, h2;
+    int i, j;
     if (!h || !dx) return;
-    dtheta[0] = dx[ESKF_IDX_DTHETA + 0];
-    dtheta[1] = dx[ESKF_IDX_DTHETA + 1];
-    dtheta[2] = dx[ESKF_IDX_DTHETA + 2];
-    eskf_mat3_skew(dtheta, skew);
-    eskf_mat15_identity(G);
+
+    h0 = ESKF_SCALAR(0.5) * dx[ESKF_IDX_DTHETA + 0];
+    h1 = ESKF_SCALAR(0.5) * dx[ESKF_IDX_DTHETA + 1];
+    h2 = ESKF_SCALAR(0.5) * dx[ESKF_IDX_DTHETA + 2];
+    G0[0][0] = ESKF_SCALAR(1.0);  G0[0][1] =  h2;                 G0[0][2] = -h1;
+    G0[1][0] = -h2;               G0[1][1] = ESKF_SCALAR(1.0);    G0[1][2] =  h0;
+    G0[2][0] =  h1;               G0[2][1] = -h0;                 G0[2][2] = ESKF_SCALAR(1.0);
+
     for (i = 0; i < 3; ++i) {
         for (j = 0; j < 3; ++j) {
-            G[i][j] -= ESKF_SCALAR(0.5) * skew[i][j];
+            T[i][j] = G0[i][0] * h->P[0][j] + G0[i][1] * h->P[1][j] + G0[i][2] * h->P[2][j];
         }
     }
-    eskf_mat15_zero(Q_zero);
-    eskf_mat15_propagate(h->P, G, Q_zero);
-    eskf_mat15_symmetrize(h->P);
+    for (i = 0; i < 3; ++i) {
+        for (j = i; j < 3; ++j) {
+            const eskf_float_t v = T[i][0] * G0[j][0] + T[i][1] * G0[j][1] + T[i][2] * G0[j][2];
+            h->P[i][j] = v; h->P[j][i] = v;
+        }
+    }
+    for (j = 3; j < ESKF_ERROR_STATE_DIM; ++j) {
+        const eskf_float_t p0 = h->P[0][j], p1 = h->P[1][j], p2 = h->P[2][j];
+        for (i = 0; i < 3; ++i) {
+            const eskf_float_t v = G0[i][0] * p0 + G0[i][1] * p1 + G0[i][2] * p2;
+            h->P[i][j] = v; h->P[j][i] = v;
+        }
+    }
 }
 
 void eskf_internal_apply_error_state(
@@ -149,284 +120,378 @@ static void _quaternion_from_euler(eskf_float_t roll,
     eskf_quat_normalize(q);
 }
 
-/**
- * @brief Generic Kalman measurement update for 3D observations with Gating
- *
- * Implements standard Kalman update equations with innovation test:
- *   S = H * P * H^T + R
- *   NIS = z^T * S^{-1} * z  (Normalized Innovation Squared)
- *   If NIS > nis_limit: REJECT update
- *   Else: K = P * H^T * S^{-1}, dx = K * z,
- *         P = (I-KH)P(I-KH)^T + KRK^T (Joseph form)
- *
- * @param h       Pointer to filter handle
- * @param z       Residual vector (3x1)
- * @param H       Jacobian matrix (3x15)
- * @param R       Measurement noise covariance (3x3)
- * @param nis_limit Innovation NIS/chi-square limit, 0 = disable gating
- * @param result  Output: Innovation test result (can be NULL)
- * @return        true if update was accepted and applied
- */
-static bool _measurement_update_3d(ESKF_Handle *h,
-                                    const eskf_float_t z[3],
-                                    eskf_float_t H[3][15],
-                                    eskf_float_t R[3][3],
-                                    eskf_float_t nis_limit,
-                                    ESKF_InnovResult *result) {
+/** Step 1 of block-sparse P = F*P*F^T + Q: compute rows 0..8 of M = F*P. */
+static void _propagate_fp_rows(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    const ESKF_TransitionBlocks *b,
+    eskf_float_t M[9][ESKF_ERROR_STATE_DIM]
+) {
+    int row, col;
+    for (col = 0; col < ESKF_ERROR_STATE_DIM; ++col) {
+        const eskf_float_t p0 = P[0][col], p1 = P[1][col], p2 = P[2][col];
+        const eskf_float_t p9 = P[9][col], p10 = P[10][col], p11 = P[11][col];
+        const eskf_float_t p12 = P[12][col], p13 = P[13][col], p14 = P[14][col];
+        for (row = 0; row < 3; ++row) {
+            const eskf_float_t pv = P[3 + row][col];
+            M[row][col] = b->f00[row][0] * p0 + b->f00[row][1] * p1 + b->f00[row][2] * p2
+                + b->f04[row][0] * p12 + b->f04[row][1] * p13 + b->f04[row][2] * p14;
+            M[3 + row][col] = pv
+                + b->f10[row][0] * p0 + b->f10[row][1] * p1 + b->f10[row][2] * p2
+                + b->f13[row][0] * p9 + b->f13[row][1] * p10 + b->f13[row][2] * p11;
+            M[6 + row][col] = P[6 + row][col] + b->dt * pv
+                + b->f20[row][0] * p0 + b->f20[row][1] * p1 + b->f20[row][2] * p2
+                + b->f23[row][0] * p9 + b->f23[row][1] * p10 + b->f23[row][2] * p11;
+        }
+    }
+}
+
+/** Step 2 of block-sparse P = F*P*F^T + Q: upper triangle of M*F^T + Q, mirrored. */
+static void _propagate_mft_and_q(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    eskf_float_t M[9][ESKF_ERROR_STATE_DIM],
+    const ESKF_TransitionBlocks *b,
+    const ESKF_ProcessNoiseScalars *q
+) {
+    int i, j, col, axis;
+    for (i = 0; i < 9; ++i) {
+        const eskf_float_t m0 = M[i][0], m1 = M[i][1], m2 = M[i][2];
+        const eskf_float_t m9 = M[i][9], m10 = M[i][10], m11 = M[i][11];
+        const eskf_float_t m12 = M[i][12], m13 = M[i][13], m14 = M[i][14];
+        if (i < 3) {
+            for (col = i; col < 3; ++col) {
+                const eskf_float_t v =
+                    m0 * b->f00[col][0] + m1 * b->f00[col][1] + m2 * b->f00[col][2]
+                    + m12 * b->f04[col][0] + m13 * b->f04[col][1] + m14 * b->f04[col][2];
+                P[i][col] = v; P[col][i] = v;
+            }
+        }
+        if (i < 6) {
+            for (col = (i > 3) ? (i - 3) : 0; col < 3; ++col) {
+                const int jx = 3 + col;
+                const eskf_float_t v = M[i][jx]
+                    + m0 * b->f10[col][0] + m1 * b->f10[col][1] + m2 * b->f10[col][2]
+                    + m9 * b->f13[col][0] + m10 * b->f13[col][1] + m11 * b->f13[col][2];
+                P[i][jx] = v; P[jx][i] = v;
+            }
+        }
+        for (col = (i > 6) ? (i - 6) : 0; col < 3; ++col) {
+            const int jx = 6 + col;
+            const eskf_float_t v = M[i][jx] + b->dt * M[i][3 + col]
+                + m0 * b->f20[col][0] + m1 * b->f20[col][1] + m2 * b->f20[col][2]
+                + m9 * b->f23[col][0] + m10 * b->f23[col][1] + m11 * b->f23[col][2];
+            P[i][jx] = v; P[jx][i] = v;
+        }
+        for (j = 9; j < ESKF_ERROR_STATE_DIM; ++j) {
+            P[i][j] = M[i][j]; P[j][i] = M[i][j];
+        }
+    }
+    for (axis = 0; axis < 3; ++axis) {
+        const eskf_float_t vp = P[ESKF_IDX_DV + axis][ESKF_IDX_DP + axis] + q->q_vp;
+        P[ESKF_IDX_DTHETA + axis][ESKF_IDX_DTHETA + axis] += q->q_theta;
+        P[ESKF_IDX_DV + axis][ESKF_IDX_DV + axis] += q->q_v;
+        P[ESKF_IDX_DP + axis][ESKF_IDX_DP + axis] += q->q_p;
+        P[ESKF_IDX_DV + axis][ESKF_IDX_DP + axis] = vp;
+        P[ESKF_IDX_DP + axis][ESKF_IDX_DV + axis] = vp;
+        P[ESKF_IDX_DAB + axis][ESKF_IDX_DAB + axis] += q->q_ab;
+        P[ESKF_IDX_DGB + axis][ESKF_IDX_DGB + axis] += q->q_gb;
+    }
+}
+
+/** Detect up to ESKF_SPARSE_MAX_ACTIVE_COLS non-zero columns of H (dim x 15). */
+static bool _find_active_cols(const eskf_float_t *H, int dim,
+                              int act[ESKF_SPARSE_MAX_ACTIVE_COLS], int *n_act) {
+    int col, r, count = 0;
+    for (col = 0; col < ESKF_ERROR_STATE_DIM; ++col) {
+        bool nz = false;
+        for (r = 0; r < dim; ++r) {
+            if (H[r * ESKF_ERROR_STATE_DIM + col] != ESKF_SCALAR(0.0)) { nz = true; break; }
+        }
+        if (nz) {
+            if (count >= ESKF_SPARSE_MAX_ACTIVE_COLS) return true;
+            act[count++] = col;
+        }
+    }
+    *n_act = count;
+    return false;
+}
+
+/** Compute PHt = P*H^T and S = H*PHt + R using only the active columns of H. */
+static void _compute_pht_s_sparse(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    const eskf_float_t *H, const eskf_float_t *R, int dim,
+    const int act[ESKF_SPARSE_MAX_ACTIVE_COLS], int n_act,
+    eskf_float_t *H_act,
+    eskf_float_t P_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_ERROR_STATE_DIM],
+    eskf_float_t *PHt, eskf_float_t *S
+) {
+    int a, i, r, c;
+    for (a = 0; a < n_act; ++a) {
+        const int col = act[a];
+        for (r = 0; r < dim; ++r) H_act[r * ESKF_SPARSE_MAX_ACTIVE_COLS + a] = H[r * 15 + col];
+        memcpy(P_act[a], P[col], sizeof(P_act[a]));
+    }
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        for (r = 0; r < dim; ++r) {
+            eskf_float_t sum = ESKF_SCALAR(0.0);
+            for (a = 0; a < n_act; ++a) {
+                sum += P_act[a][i] * H_act[r * ESKF_SPARSE_MAX_ACTIVE_COLS + a];
+            }
+            PHt[i * dim + r] = sum;
+        }
+    }
+    for (r = 0; r < dim; ++r) {
+        for (c = 0; c < dim; ++c) {
+            eskf_float_t sum = R[r * dim + c];
+            for (a = 0; a < n_act; ++a) {
+                sum += H_act[r * ESKF_SPARSE_MAX_ACTIVE_COLS + a] * PHt[act[a] * dim + c];
+            }
+            S[r * dim + c] = sum;
+        }
+    }
+}
+
+/** Dense fallback for PHt = P*H^T and S = H*PHt + R when H has > 3 active cols. */
+static void _compute_pht_s_dense(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    const eskf_float_t *H, const eskf_float_t *R, int dim,
+    eskf_float_t *PHt, eskf_float_t *S
+) {
+    int i, r, c, k;
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        for (r = 0; r < dim; ++r) {
+            eskf_float_t sum = ESKF_SCALAR(0.0);
+            for (k = 0; k < ESKF_ERROR_STATE_DIM; ++k) sum += P[i][k] * H[r * 15 + k];
+            PHt[i * dim + r] = sum;
+        }
+    }
+    for (r = 0; r < dim; ++r) {
+        for (c = 0; c < dim; ++c) {
+            eskf_float_t sum = R[r * dim + c];
+            for (k = 0; k < ESKF_ERROR_STATE_DIM; ++k) sum += H[r * 15 + k] * PHt[k * dim + c];
+            S[r * dim + c] = sum;
+        }
+    }
+}
+
+/** Build active-subspace Joseph factors M_act and U = ((I - K*H)*P)[:, act]. */
+static void _joseph_build_u(
+    eskf_float_t A_strip[ESKF_ERROR_STATE_DIM][ESKF_SPARSE_MAX_ACTIVE_COLS],
+    eskf_float_t P_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_ERROR_STATE_DIM],
+    const int act[ESKF_SPARSE_MAX_ACTIVE_COLS], int n_act,
+    int8_t act_slot[ESKF_ERROR_STATE_DIM],
+    eskf_float_t M_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_SPARSE_MAX_ACTIVE_COLS],
+    eskf_float_t U[ESKF_ERROR_STATE_DIM][ESKF_SPARSE_MAX_ACTIVE_COLS]
+) {
+    int i, a, b, c;
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) act_slot[i] = -1;
+    for (a = 0; a < n_act; ++a) act_slot[act[a]] = (int8_t)a;
+    for (b = 0; b < n_act; ++b) {
+        for (a = 0; a < n_act; ++a) {
+            M_act[b][a] = ((b == a) ? ESKF_SCALAR(1.0) : ESKF_SCALAR(0.0)) - A_strip[act[b]][a];
+        }
+    }
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        const int si = act_slot[i];
+        for (c = 0; c < n_act; ++c) {
+            eskf_float_t sum = (si >= 0) ? ESKF_SCALAR(0.0) : P_act[c][i];
+            for (a = 0; a < n_act; ++a) {
+                sum += (si >= 0 ? M_act[si][a] : -A_strip[i][a]) * P_act[a][act[c]];
+            }
+            U[i][c] = sum;
+        }
+    }
+}
+
+/** Evaluate ((I - K*H) * P * (I - K*H)^T)[i][j] using prebuilt sparse factors. */
+static eskf_float_t _joseph_eval_entry(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    eskf_float_t A_strip[ESKF_ERROR_STATE_DIM][ESKF_SPARSE_MAX_ACTIVE_COLS],
+    eskf_float_t P_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_ERROR_STATE_DIM],
+    eskf_float_t M_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_SPARSE_MAX_ACTIVE_COLS],
+    eskf_float_t U[ESKF_ERROR_STATE_DIM][ESKF_SPARSE_MAX_ACTIVE_COLS],
+    const int8_t act_slot[ESKF_ERROR_STATE_DIM], int n_act, int i, int j
+) {
+    const int si = act_slot[i], sj = act_slot[j];
+    int a;
+    if (sj >= 0) {
+        eskf_float_t val = ESKF_SCALAR(0.0);
+        for (a = 0; a < n_act; ++a) val += U[i][a] * M_act[sj][a];
+        return val;
+    }
+    {
+        eskf_float_t val = (si >= 0) ? ESKF_SCALAR(0.0) : P[i][j];
+        for (a = 0; a < n_act; ++a) {
+            val += (si >= 0 ? M_act[si][a] : -A_strip[i][a]) * P_act[a][j];
+        }
+        for (a = 0; a < n_act; ++a) val -= U[i][a] * A_strip[j][a];
+        return val;
+    }
+}
+
+/** Exact in-place sparse Joseph update for dim in {1, 3} with <= 3 active H cols. */
+static void _joseph_apply_sparse(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    const eskf_float_t *K, const eskf_float_t *R, const eskf_float_t *H_act,
+    eskf_float_t P_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_ERROR_STATE_DIM],
+    const int act[ESKF_SPARSE_MAX_ACTIVE_COLS], int n_act, int dim
+) {
+    eskf_float_t A_strip[ESKF_ERROR_STATE_DIM][ESKF_SPARSE_MAX_ACTIVE_COLS];
+    eskf_float_t U[ESKF_ERROR_STATE_DIM][ESKF_SPARSE_MAX_ACTIVE_COLS];
+    eskf_float_t M_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_SPARSE_MAX_ACTIVE_COLS];
+    int8_t act_slot[ESKF_ERROR_STATE_DIM];
+    int i, j, a, b, r;
+
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        for (a = 0; a < n_act; ++a) {
+            eskf_float_t s = ESKF_SCALAR(0.0);
+            for (r = 0; r < dim; ++r) {
+                s += K[i * dim + r] * H_act[r * ESKF_SPARSE_MAX_ACTIVE_COLS + a];
+            }
+            A_strip[i][a] = s;
+        }
+    }
+    _joseph_build_u(A_strip, P_act, act, n_act, act_slot, M_act, U);
+
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        eskf_float_t kr[3];
+        for (b = 0; b < dim; ++b) {
+            eskf_float_t s = ESKF_SCALAR(0.0);
+            for (a = 0; a < dim; ++a) s += K[i * dim + a] * R[a * dim + b];
+            kr[b] = s;
+        }
+        for (j = i; j < ESKF_ERROR_STATE_DIM; ++j) {
+            eskf_float_t val = _joseph_eval_entry(P, A_strip, P_act, M_act, U,
+                                                  act_slot, n_act, i, j);
+            for (b = 0; b < dim; ++b) val += kr[b] * K[j * dim + b];
+            P[i][j] = val; P[j][i] = val;
+        }
+    }
+}
+
+/** Compact in-place Joseph fallback for > 3 active H cols: P - K*HP - PHt*K^T + K*S*K^T. */
+static void _joseph_apply_fallback(
+    eskf_float_t P[ESKF_ERROR_STATE_DIM][ESKF_ERROR_STATE_DIM],
+    const eskf_float_t *K, const eskf_float_t *PHt, const eskf_float_t *S, int dim
+) {
+    int i, j, a, b;
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        eskf_float_t ks[3];
+        for (b = 0; b < dim; ++b) {
+            eskf_float_t s = ESKF_SCALAR(0.0);
+            for (a = 0; a < dim; ++a) s += K[i * dim + a] * S[a * dim + b];
+            ks[b] = s;
+        }
+        for (j = i; j < ESKF_ERROR_STATE_DIM; ++j) {
+            eskf_float_t val = P[i][j];
+            for (b = 0; b < dim; ++b) {
+                val += ks[b] * K[j * dim + b]
+                    - K[i * dim + b] * PHt[j * dim + b]
+                    - PHt[i * dim + b] * K[j * dim + b];
+            }
+            P[i][j] = val; P[j][i] = val;
+        }
+    }
+}
+
+/** Populate innovation diagnostics for 1D or 3D measurement updates. */
+static void _fill_innov_result(ESKF_InnovResult *result, const eskf_float_t *z,
+                               const eskf_float_t *S, int dim,
+                               eskf_float_t nis, eskf_float_t nis_limit) {
+    int i;
+    if (result == NULL) return;
+    for (i = 0; i < 3; ++i) {
+        result->innovation[i] = (i < dim) ? (float)z[i] : 0.0f;
+        result->innov_var[i] = (i < dim) ? (float)S[i * dim + i] : 0.0f;
+    }
+    result->nis = (float)nis;
+    result->test_ratio = (nis_limit > ESKF_SCALAR(0.0)) ? (float)(nis / nis_limit) : 0.0f;
+    result->accepted = (nis_limit <= ESKF_SCALAR(0.0)) || (nis <= nis_limit);
+}
+
+/** Generic Kalman measurement update for 3D observations with NIS gating. */
+static bool _measurement_update_3d(ESKF_Handle *h, const eskf_float_t z[3],
+                                   eskf_float_t H[3][15], eskf_float_t R[3][3],
+                                   eskf_float_t nis_limit, ESKF_InnovResult *result) {
+    int act[ESKF_SPARSE_MAX_ACTIVE_COLS], n_act = 0;
+    eskf_float_t H_act[3][ESKF_SPARSE_MAX_ACTIVE_COLS];
+    eskf_float_t P_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_ERROR_STATE_DIM];
+    eskf_float_t PHt[ESKF_ERROR_STATE_DIM][3], S[3][3], S_inv[3][3];
+    eskf_float_t K[ESKF_ERROR_STATE_DIM][3], dx[ESKF_ERROR_STATE_DIM];
+    bool dense_h;
+    int i, j;
+
     if (!h) return false;
-
-    /* --- 1. Compute PHt = P * H^T (15x3) --- */
-    eskf_float_t PHt[15][3];
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 3; j++) {
-            eskf_float_t sum = 0.0;
-            for (int k = 0; k < 15; k++) {
-                sum += h->P[i][k] * H[j][k];  /* H^T[k][j] = H[j][k] */
-            }
-            PHt[i][j] = sum;
-        }
+    dense_h = _find_active_cols(&H[0][0], 3, act, &n_act);
+    if (!dense_h) {
+        _compute_pht_s_sparse(h->P, &H[0][0], &R[0][0], 3, act, n_act,
+                              &H_act[0][0], P_act, &PHt[0][0], &S[0][0]);
+    } else {
+        _compute_pht_s_dense(h->P, &H[0][0], &R[0][0], 3, &PHt[0][0], &S[0][0]);
     }
+    if (!eskf_mat3_inv(S, S_inv)) return false;
 
-    /* --- 2. Compute S = H * PHt + R (3x3) --- */
-    eskf_float_t S[3][3];
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) {
-            eskf_float_t sum = R[i][j];
-            for (int k = 0; k < 15; k++) {
-                sum += H[i][k] * PHt[k][j];
-            }
-            S[i][j] = sum;
-        }
-    }
-
-    /* --- 3. Invert S --- */
-    eskf_float_t S_inv[3][3];
-    if (!eskf_mat3_inv(S, S_inv)) {
-        return false;  /* Singular matrix */
-    }
-
-    /* --- 4. Innovation Gating (NIS Test) --- */
     if (nis_limit > ESKF_SCALAR(0.0) || result != NULL) {
-        /* Compute NIS = z^T * S_inv * z (Mahalanobis distance squared) */
-        eskf_float_t S_inv_z[3];
-        for (int i = 0; i < 3; i++) {
-            S_inv_z[i] = S_inv[i][0] * z[0] + S_inv[i][1] * z[1] + S_inv[i][2] * z[2];
+        eskf_float_t nis = ESKF_SCALAR(0.0);
+        for (i = 0; i < 3; ++i) {
+            nis += z[i] * (S_inv[i][0] * z[0] + S_inv[i][1] * z[1] + S_inv[i][2] * z[2]);
         }
-        eskf_float_t nis = z[0] * S_inv_z[0] + z[1] * S_inv_z[1] + z[2] * S_inv_z[2];
-
-        /* Fill result structure if provided */
-        if (result != NULL) {
-            result->innovation[0] = (float)z[0];
-            result->innovation[1] = (float)z[1];
-            result->innovation[2] = (float)z[2];
-            result->innov_var[0] = (float)S[0][0];
-            result->innov_var[1] = (float)S[1][1];
-            result->innov_var[2] = (float)S[2][2];
-            result->nis = (float)nis;
-            result->test_ratio =
-                (nis_limit > ESKF_SCALAR(0.0)) ? (float)(nis / nis_limit) : 0.0f;
-            result->accepted = (nis_limit <= ESKF_SCALAR(0.0)) || (nis <= nis_limit);
-        }
-
-        /* Reject update if innovation exceeds gate */
-        if (nis_limit > ESKF_SCALAR(0.0) && nis > nis_limit) {
-            return false;  /* Measurement rejected by gate */
-        }
+        _fill_innov_result(result, z, &S[0][0], 3, nis, nis_limit);
+        if (nis_limit > ESKF_SCALAR(0.0) && nis > nis_limit) return false;
     }
 
-    /* --- 5. Compute Kalman Gain K = PHt * S_inv (15x3) --- */
-    eskf_float_t K[15][3] = {{0}};
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 3; j++) {
-            eskf_float_t sum = 0.0;
-            for (int k = 0; k < 3; k++) {
-                sum += PHt[i][k] * S_inv[k][j];
-            }
-            K[i][j] = sum;
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
+        for (j = 0; j < 3; ++j) {
+            K[i][j] = PHt[i][0] * S_inv[0][j] + PHt[i][1] * S_inv[1][j] + PHt[i][2] * S_inv[2][j];
         }
-    }
-
-    /* --- 6. Compute error state dx = K * z (15x1) --- */
-    eskf_float_t dx[15];
-    for (int i = 0; i < 15; i++) {
         dx[i] = K[i][0] * z[0] + K[i][1] * z[1] + K[i][2] * z[2];
     }
-
-    /* --- 7. Joseph covariance update --- */
-    /* Compute KH (15x15) */
-    eskf_float_t KH[15][15];
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 15; j++) {
-            eskf_float_t sum = 0.0;
-            for (int k = 0; k < 3; k++) {
-                sum += K[i][k] * H[k][j];
-            }
-            KH[i][j] = sum;
-        }
+    if (!dense_h) {
+        _joseph_apply_sparse(h->P, &K[0][0], &R[0][0], &H_act[0][0], P_act, act, n_act, 3);
+    } else {
+        _joseph_apply_fallback(h->P, &K[0][0], &PHt[0][0], &S[0][0], 3);
     }
-
-    /* I_KH = I - KH */
-    eskf_float_t I_KH[15][15];
-    eskf_mat15_identity(I_KH);
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 15; j++) {
-            I_KH[i][j] -= KH[i][j];
-        }
-    }
-
-    /* AP = (I - KH) * P */
-    eskf_float_t AP[15][15];
-    eskf_mat15_mul_mat15(I_KH, h->P, AP);
-
-    /* P_new = AP * (I - KH)^T + K * R * K^T */
-    eskf_float_t P_new[15][15];
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 15; j++) {
-            eskf_float_t sum = 0.0;
-            for (int k = 0; k < 15; k++) {
-                sum += AP[i][k] * I_KH[j][k];
-            }
-            for (int a = 0; a < 3; a++) {
-                for (int b = 0; b < 3; b++) {
-                    sum += K[i][a] * R[a][b] * K[j][b];
-                }
-            }
-            P_new[i][j] = sum;
-        }
-    }
-
-    /* Force symmetry and copy back */
-    eskf_mat15_symmetrize(P_new);
-    eskf_mat15_copy(P_new, h->P);
-
-    /* --- 8. Inject error into nominal state --- */
     eskf_internal_apply_error_state(h, dx);
-
     return true;
 }
 
-/**
- * @brief Efficient Kalman measurement update for 1D (scalar) observations with Gating
- *
- * Optimized for scalar measurements like barometer.
- * NIS = z^2 / S, test against a one-dimensional chi-square limit.
- *
- * @param h       Pointer to filter handle
- * @param z       Residual (scalar)
- * @param H       Jacobian row vector (1x15)
- * @param R       Measurement noise variance (scalar)
- * @param nis_limit Innovation NIS/chi-square limit, 0 = disable gating
- * @param result  Output: Innovation test result (can be NULL)
- * @return        true if update was accepted and applied
- */
-static bool _measurement_update_1d(ESKF_Handle *h,
-                                    eskf_float_t z,
-                                    const eskf_float_t H[15],
-                                    eskf_float_t R,
-                                    eskf_float_t nis_limit,
-                                    ESKF_InnovResult *result) {
+/** Efficient Kalman measurement update for 1D (scalar) observations with NIS gating. */
+static bool _measurement_update_1d(ESKF_Handle *h, eskf_float_t z,
+                                   const eskf_float_t H[15], eskf_float_t R,
+                                   eskf_float_t nis_limit, ESKF_InnovResult *result) {
+    int act[ESKF_SPARSE_MAX_ACTIVE_COLS], n_act = 0;
+    eskf_float_t H_act[ESKF_SPARSE_MAX_ACTIVE_COLS];
+    eskf_float_t P_act[ESKF_SPARSE_MAX_ACTIVE_COLS][ESKF_ERROR_STATE_DIM];
+    eskf_float_t PHt[ESKF_ERROR_STATE_DIM], S, S_inv;
+    eskf_float_t K[ESKF_ERROR_STATE_DIM], dx[ESKF_ERROR_STATE_DIM];
+    bool dense_h;
+    int i;
+
     if (!h) return false;
-
-    /* --- 1. Compute PHt = P * H^T (15x1) --- */
-    eskf_float_t PHt[15];
-    for (int i = 0; i < 15; i++) {
-        eskf_float_t sum = 0.0;
-        for (int k = 0; k < 15; k++) {
-            sum += h->P[i][k] * H[k];
-        }
-        PHt[i] = sum;
+    dense_h = _find_active_cols(H, 1, act, &n_act);
+    if (!dense_h) {
+        _compute_pht_s_sparse(h->P, H, &R, 1, act, n_act, H_act, P_act, PHt, &S);
+    } else {
+        _compute_pht_s_dense(h->P, H, &R, 1, PHt, &S);
     }
+    if (ESKF_ABS(S) < ESKF_SCALAR(ESKF_EPSILON)) return false;
 
-    /* --- 2. Compute S = H * PHt + R (scalar) --- */
-    eskf_float_t S = R;
-    for (int k = 0; k < 15; k++) {
-        S += H[k] * PHt[k];
-    }
-
-    /* --- 3. Check for singularity --- */
-    if (ESKF_ABS(S) < ESKF_SCALAR(ESKF_EPSILON)) {
-        return false;
-    }
-
-    /* --- 4. Innovation Gating (NIS Test for scalar) --- */
     if (nis_limit > ESKF_SCALAR(0.0) || result != NULL) {
-        /* Compute NIS = z^2 / S (1-DOF chi-squared) */
-        eskf_float_t nis = (z * z) / S;
-
-        /* Fill result structure if provided */
-        if (result != NULL) {
-            result->innovation[0] = (float)z;
-            result->innovation[1] = 0.0f;
-            result->innovation[2] = 0.0f;
-            result->innov_var[0] = (float)S;
-            result->innov_var[1] = 0.0f;
-            result->innov_var[2] = 0.0f;
-            result->nis = (float)nis;
-            result->test_ratio =
-                (nis_limit > ESKF_SCALAR(0.0)) ? (float)(nis / nis_limit) : 0.0f;
-            result->accepted = (nis_limit <= ESKF_SCALAR(0.0)) || (nis <= nis_limit);
-        }
-
-        /* Reject update if innovation exceeds gate */
-        if (nis_limit > ESKF_SCALAR(0.0) && nis > nis_limit) {
-            return false;  /* Measurement rejected by gate */
-        }
+        const eskf_float_t nis = (z * z) / S;
+        _fill_innov_result(result, &z, &S, 1, nis, nis_limit);
+        if (nis_limit > ESKF_SCALAR(0.0) && nis > nis_limit) return false;
     }
 
-    /* --- 5. Compute Kalman Gain K = PHt / S (15x1) --- */
-    eskf_float_t S_inv = ESKF_SCALAR(1.0) / S;
-    eskf_float_t K[15];
-    for (int i = 0; i < 15; i++) {
+    S_inv = ESKF_SCALAR(1.0) / S;
+    for (i = 0; i < ESKF_ERROR_STATE_DIM; ++i) {
         K[i] = PHt[i] * S_inv;
-    }
-
-    /* --- 6. Compute error state dx = K * z (15x1) --- */
-    eskf_float_t dx[15];
-    for (int i = 0; i < 15; i++) {
         dx[i] = K[i] * z;
     }
-
-    /* --- 7. Joseph covariance update --- */
-    /* Compute KH (15x15): KH[i][j] = K[i] * H[j] */
-    eskf_float_t KH[15][15];
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 15; j++) {
-            KH[i][j] = K[i] * H[j];
-        }
+    if (!dense_h) {
+        _joseph_apply_sparse(h->P, K, &R, H_act, P_act, act, n_act, 1);
+    } else {
+        _joseph_apply_fallback(h->P, K, PHt, &S, 1);
     }
-
-    /* I_KH = I - KH */
-    eskf_float_t I_KH[15][15];
-    eskf_mat15_identity(I_KH);
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 15; j++) {
-            I_KH[i][j] -= KH[i][j];
-        }
-    }
-
-    /* AP = (I - KH) * P */
-    eskf_float_t AP[15][15];
-    eskf_mat15_mul_mat15(I_KH, h->P, AP);
-
-    /* P_new = AP * (I - KH)^T + K * R * K^T */
-    eskf_float_t P_new[15][15];
-    for (int i = 0; i < 15; i++) {
-        for (int j = 0; j < 15; j++) {
-            eskf_float_t sum = K[i] * R * K[j];
-            for (int k = 0; k < 15; k++) {
-                sum += AP[i][k] * I_KH[j][k];
-            }
-            P_new[i][j] = sum;
-        }
-    }
-
-    /* Force symmetry and copy back */
-    eskf_mat15_symmetrize(P_new);
-    eskf_mat15_copy(P_new, h->P);
-
-    /* --- 8. Inject error into nominal state --- */
     eskf_internal_apply_error_state(h, dx);
-
     return true;
 }
 
@@ -437,72 +502,30 @@ static bool _measurement_update_1d(ESKF_Handle *h,
 void eskf_init(ESKF_Handle *h,
                const eskf_float_t init_pos[3],
                const eskf_float_t init_q[4]) {
+    int i;
     if (!h) return;
 
-    /* Clear entire structure */
     memset(h, 0, sizeof(ESKF_Handle));
-
-    /* Initialize nominal state */
-    if (init_pos) {
-        eskf_vec3_copy(init_pos, h->state.p);
-    } else {
-        eskf_vec3_zero(h->state.p);
-    }
-
-    eskf_vec3_zero(h->state.v);
-
+    if (init_pos) eskf_vec3_copy(init_pos, h->state.p);
     if (init_q) {
         eskf_quat_copy(init_q, h->state.q);
         eskf_quat_normalize(h->state.q);
     } else {
         eskf_quat_identity(h->state.q);
     }
-
-    eskf_vec3_zero(h->state.ab);
-    eskf_vec3_zero(h->state.gb);
-
-    /* Initialize error state to zero */
-    memset(&h->error_state, 0, sizeof(ESKF_ErrorState));
-
-    /* Initialize covariance with reasonable defaults */
-    eskf_mat15_zero(h->P);
-    /* Attitude uncertainty: ~10 degrees ≈ 0.17 rad, variance ≈ 0.03 */
-    h->P[0][0] = ESKF_SCALAR(0.03);
-    h->P[1][1] = ESKF_SCALAR(0.03);
-    h->P[2][2] = ESKF_SCALAR(0.03);
-    /* Velocity uncertainty: ~1 m/s */
-    h->P[3][3] = ESKF_SCALAR(1.0);
-    h->P[4][4] = ESKF_SCALAR(1.0);
-    h->P[5][5] = ESKF_SCALAR(1.0);
-    /* Position uncertainty: ~10 m */
-    h->P[6][6] = ESKF_SCALAR(100.0);
-    h->P[7][7] = ESKF_SCALAR(100.0);
-    h->P[8][8] = ESKF_SCALAR(100.0);
-    /* Accel bias uncertainty: ~0.1 m/s² */
-    h->P[9][9] = ESKF_SCALAR(0.01);
-    h->P[10][10] = ESKF_SCALAR(0.01);
-    h->P[11][11] = ESKF_SCALAR(0.01);
-    /* Gyro bias uncertainty: ~0.01 rad/s */
-    h->P[12][12] = ESKF_SCALAR(0.0001);
-    h->P[13][13] = ESKF_SCALAR(0.0001);
-    h->P[14][14] = ESKF_SCALAR(0.0001);
-
-    /* Default configuration (typical MEMS IMU values) */
-    h->cfg.sigma_acc = ESKF_SCALAR(0.1);        /* m/s²/√Hz */
-    h->cfg.sigma_gyr = ESKF_SCALAR(0.01);       /* rad/s/√Hz */
-    h->cfg.sigma_acc_bias = ESKF_SCALAR(0.001); /* m/s³/√Hz */
-    h->cfg.sigma_gyr_bias = ESKF_SCALAR(0.0001);/* rad/s²/√Hz */
-
-    /* Gravity in NED frame: [0, 0, +g] (down is positive) */
-    h->gravity[0] = ESKF_SCALAR(0.0);
-    h->gravity[1] = ESKF_SCALAR(0.0);
+    for (i = 0; i < 3; ++i) {
+        h->P[ESKF_IDX_DTHETA + i][ESKF_IDX_DTHETA + i] = ESKF_SCALAR(0.03);
+        h->P[ESKF_IDX_DV + i][ESKF_IDX_DV + i] = ESKF_SCALAR(1.0);
+        h->P[ESKF_IDX_DP + i][ESKF_IDX_DP + i] = ESKF_SCALAR(100.0);
+        h->P[ESKF_IDX_DAB + i][ESKF_IDX_DAB + i] = ESKF_SCALAR(0.01);
+        h->P[ESKF_IDX_DGB + i][ESKF_IDX_DGB + i] = ESKF_SCALAR(0.0001);
+    }
+    h->cfg.sigma_acc = ESKF_SCALAR(0.1);
+    h->cfg.sigma_gyr = ESKF_SCALAR(0.01);
+    h->cfg.sigma_acc_bias = ESKF_SCALAR(0.001);
+    h->cfg.sigma_gyr_bias = ESKF_SCALAR(0.0001);
     h->gravity[2] = ESKF_SCALAR(ESKF_GRAVITY);
-
-    /* Default magnetic reference: North */
     h->mag_ref[0] = ESKF_SCALAR(1.0);
-    h->mag_ref[1] = ESKF_SCALAR(0.0);
-    h->mag_ref[2] = ESKF_SCALAR(0.0);
-
     h->initialized = true;
 }
 
@@ -540,145 +563,67 @@ void eskf_predict(ESKF_Handle *h,
                   const eskf_float_t acc_m[3],
                   const eskf_float_t gyr_m[3],
                   eskf_float_t dt) {
+    eskf_float_t acc_correct[3], gyr_correct[3], R[3][3], acc_earth[3], acc_total[3];
+    eskf_float_t d_theta[3], dq[4], q_new[4], dt2_half;
+    ESKF_TransitionBlocks blocks;
+    ESKF_ProcessNoiseScalars q_scalars;
+    eskf_float_t M[9][ESKF_ERROR_STATE_DIM];
+
     if (!h || !h->initialized || !acc_m || !gyr_m || dt <= ESKF_SCALAR(0.0)) return;
 
-    /* ========================================
-     * Step 1: De-bias IMU inputs
-     * ======================================== */
-    eskf_float_t acc_correct[3], gyr_correct[3];
-    eskf_vec3_sub(acc_m, h->state.ab, acc_correct);  /* acc_correct = acc_m - ab */
-    eskf_vec3_sub(gyr_m, h->state.gb, gyr_correct);  /* gyr_correct = gyr_m - gb */
-
-    /* ========================================
-     * Step 2: Get current rotation matrix R_nb (Body to Earth)
-     * ======================================== */
-    eskf_float_t R[3][3];
+    eskf_vec3_sub(acc_m, h->state.ab, acc_correct);
+    eskf_vec3_sub(gyr_m, h->state.gb, gyr_correct);
     eskf_quat_to_rot_mat3(h->state.q, R);
-
-    /* ========================================
-     * Step 3: Rotate acceleration to Earth frame
-     * a_earth = R * acc_correct
-     * ======================================== */
-    eskf_float_t acc_earth[3];
     eskf_mat3_mul_vec3(R, acc_correct, acc_earth);
-
-    /* ========================================
-     * Step 4: Add gravity (NED: g = [0, 0, +9.81])
-     * a_total = a_earth + g
-     * ======================================== */
-    eskf_float_t acc_total[3];
     eskf_vec3_add(acc_earth, h->gravity, acc_total);
 
-    /* Linearize at the pre-integration state used by the nominal update. */
-    eskf_float_t F[15][15];
-    eskf_model_transition(h->state.q, acc_correct, gyr_correct, dt, F);
-
-    /* ========================================
-     * Step 5: Integrate Nominal State
-     * ======================================== */
-
-    /* Position: p += v*dt + 0.5*a*dt² */
-    eskf_float_t dt2_half = ESKF_SCALAR(0.5) * dt * dt;
+    /* Linearize at pre-integration state, then integrate nominal kinematics. */
+    eskf_model_transition_blocks(h->state.q, acc_correct, gyr_correct, dt, &blocks);
+    dt2_half = ESKF_SCALAR(0.5) * dt * dt;
     h->state.p[0] += h->state.v[0] * dt + acc_total[0] * dt2_half;
     h->state.p[1] += h->state.v[1] * dt + acc_total[1] * dt2_half;
     h->state.p[2] += h->state.v[2] * dt + acc_total[2] * dt2_half;
-
-    /* Velocity: v += a*dt */
     h->state.v[0] += acc_total[0] * dt;
     h->state.v[1] += acc_total[1] * dt;
     h->state.v[2] += acc_total[2] * dt;
 
-    /* Quaternion: q = q ⊗ δq
-     * where δq is from the gyro rotation: dtheta = gyr_correct * dt
-     */
-    eskf_float_t d_theta[3];
     eskf_vec3_scale(gyr_correct, dt, d_theta);
-
-    eskf_float_t dq[4];
     eskf_quat_from_rotation_vector(d_theta, dq);
-
-    eskf_float_t q_new[4];
     eskf_quat_mult(h->state.q, dq, q_new);
     eskf_quat_normalize(q_new);
     eskf_quat_copy(q_new, h->state.q);
 
-    /* ========================================
-     * Step 7: Build Process Noise Q (15x15)
-     *
-     * First-order discretization of continuous white-noise densities:
-     *   Q_θθ = σ_gyr² * dt
-     *   Q_vv = σ_acc² * dt
-     *   Q_vp = Q_pv = σ_acc² * dt² / 2
-     *   Q_pp = σ_acc² * dt³ / 3
-     *   Q_ab = σ_ab² * dt     (random walk on accel bias)
-     *   Q_gb = σ_gb² * dt     (random walk on gyro bias)
-     *
-     * sigma_acc and sigma_gyr are noise densities, not per-sample standard
-     * deviations. Using dt² for them would make covariance depend incorrectly
-     * on sample rate and become overconfident at high IMU rates.
-     * ======================================== */
-    eskf_float_t Q[15][15];
-    eskf_model_process_noise(&h->cfg, dt, Q);
-
-    /* ========================================
-     * Step 8: Propagate Covariance
-     * P = F * P * F^T + Q
-     * ======================================== */
-    eskf_mat15_propagate(h->P, F, Q);
-
-    /* Ensure numerical stability */
-    eskf_mat15_symmetrize(h->P);
+    /* Propagate covariance P = F * P * F^T + Q using exact block sparsity. */
+    eskf_model_process_noise_scalars(&h->cfg, dt, &q_scalars);
+    _propagate_fp_rows(h->P, &blocks, M);
+    _propagate_mft_and_q(h->P, M, &blocks, &q_scalars);
 }
 
 /* ============================================================================
  * Measurement Updates
  * ============================================================================ */
 
-void eskf_update_position(ESKF_Handle *h,
-                          const eskf_float_t pos_m[3],
-                          eskf_float_t R_pos,
-                          ESKF_InnovResult *result) {
+void eskf_update_position(ESKF_Handle *h, const eskf_float_t pos_m[3],
+                          eskf_float_t R_pos, ESKF_InnovResult *result) {
+    eskf_float_t z[3], H[3][15], R[3][3];
     if (!h || !h->initialized || !pos_m || R_pos <= ESKF_SCALAR(0.0)) return;
-
-    /* Residual: z = measurement - prediction */
-    eskf_float_t z[3];
     eskf_vec3_sub(pos_m, h->state.p, z);
-
-    /* Jacobian H (3x15): H selects position error at indices 6-8 */
-    eskf_float_t H[3][15];
     memset(H, 0, sizeof(H));
-    H[0][6] = ESKF_SCALAR(1.0);
-    H[1][7] = ESKF_SCALAR(1.0);
-    H[2][8] = ESKF_SCALAR(1.0);
-
-    /* Measurement noise R (3x3 diagonal) */
-    eskf_float_t R[3][3];
+    H[0][6] = H[1][7] = H[2][8] = ESKF_SCALAR(1.0);
     eskf_mat3_zero(R);
-    R[0][0] = R_pos;
-    R[1][1] = R_pos;
-    R[2][2] = R_pos;
-
+    R[0][0] = R[1][1] = R[2][2] = R_pos;
     _measurement_update_3d(h, z, H, R, ESKF_NIS_LIMIT_3D_3SIGMA, result);
 }
 
-void eskf_update_velocity(ESKF_Handle *h,
-                          const eskf_float_t velocity_m_s[3],
-                          eskf_float_t R_velocity,
-                          ESKF_InnovResult *result) {
-    eskf_float_t z[3];
-    eskf_float_t H[3][15];
-    eskf_float_t R[3][3];
+void eskf_update_velocity(ESKF_Handle *h, const eskf_float_t velocity_m_s[3],
+                          eskf_float_t R_velocity, ESKF_InnovResult *result) {
+    eskf_float_t z[3], H[3][15], R[3][3];
     if (!h || !h->initialized || !velocity_m_s || R_velocity <= ESKF_SCALAR(0.0)) return;
-
     eskf_vec3_sub(velocity_m_s, h->state.v, z);
     memset(H, 0, sizeof(H));
-    H[0][ESKF_IDX_DV + 0] = ESKF_SCALAR(1.0);
-    H[1][ESKF_IDX_DV + 1] = ESKF_SCALAR(1.0);
-    H[2][ESKF_IDX_DV + 2] = ESKF_SCALAR(1.0);
+    H[0][ESKF_IDX_DV + 0] = H[1][ESKF_IDX_DV + 1] = H[2][ESKF_IDX_DV + 2] = ESKF_SCALAR(1.0);
     eskf_mat3_zero(R);
-    R[0][0] = R_velocity;
-    R[1][1] = R_velocity;
-    R[2][2] = R_velocity;
+    R[0][0] = R[1][1] = R[2][2] = R_velocity;
     _measurement_update_3d(h, z, H, R, ESKF_NIS_LIMIT_3D_3SIGMA, result);
 }
 
